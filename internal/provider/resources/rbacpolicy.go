@@ -1,11 +1,14 @@
 package resources
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -13,8 +16,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 	"github.com/stytchauth/stytch-management-go/v3/pkg/api"
 	"github.com/stytchauth/stytch-management-go/v3/pkg/models/projects"
@@ -47,13 +52,13 @@ type rbacPolicyModel struct {
 	// B2B-only fields
 	StytchMember    types.Object `tfsdk:"stytch_member"`
 	StytchAdmin     types.Object `tfsdk:"stytch_admin"`
-	StytchResources types.Set    `tfsdk:"stytch_resources"`
+	StytchResources types.List   `tfsdk:"stytch_resources"`
 	// Consumer-only field
 	StytchUser types.Object `tfsdk:"stytch_user"`
 	// Shared fields
-	CustomRoles     types.Set `tfsdk:"custom_roles"`
-	CustomResources types.Set `tfsdk:"custom_resources"`
-	CustomScopes    types.Set `tfsdk:"custom_scopes"`
+	CustomRoles     types.List `tfsdk:"custom_roles"`
+	CustomResources types.List `tfsdk:"custom_resources"`
+	CustomScopes    types.List `tfsdk:"custom_scopes"`
 }
 
 type rbacPolicyResourceModelV0 struct {
@@ -79,20 +84,14 @@ func (m rbacPolicyModel) toPolicy(ctx context.Context) (rbacpolicy.Policy, diag.
 	// B2B fields - use rbacPolicyDefaultRoleModel and toDefaultRole() to create DefaultRole (only permissions)
 	if !m.StytchMember.IsUnknown() && !m.StytchMember.IsNull() {
 		var stytchMember rbacPolicyDefaultRoleModel
-		diags.Append(m.StytchMember.As(ctx, &stytchMember, basetypes.ObjectAsOptions{
-			UnhandledNullAsEmpty:    true,
-			UnhandledUnknownAsEmpty: true,
-		})...)
+		diags.Append(m.StytchMember.As(ctx, &stytchMember, objectAsOptions)...)
 		role := stytchMember.toDefaultRole()
 		policy.StytchMember = &role
 	}
 
 	if !m.StytchAdmin.IsUnknown() && !m.StytchAdmin.IsNull() {
 		var stytchAdmin rbacPolicyDefaultRoleModel
-		diags.Append(m.StytchAdmin.As(ctx, &stytchAdmin, basetypes.ObjectAsOptions{
-			UnhandledNullAsEmpty:    true,
-			UnhandledUnknownAsEmpty: true,
-		})...)
+		diags.Append(m.StytchAdmin.As(ctx, &stytchAdmin, objectAsOptions)...)
 		role := stytchAdmin.toDefaultRole()
 		policy.StytchAdmin = &role
 	}
@@ -100,10 +99,7 @@ func (m rbacPolicyModel) toPolicy(ctx context.Context) (rbacpolicy.Policy, diag.
 	// Consumer field - use rbacPolicyDefaultRoleModel and toDefaultRole() for default roles
 	if !m.StytchUser.IsUnknown() && !m.StytchUser.IsNull() {
 		var stytchUser rbacPolicyDefaultRoleModel
-		diags.Append(m.StytchUser.As(ctx, &stytchUser, basetypes.ObjectAsOptions{
-			UnhandledNullAsEmpty:    true,
-			UnhandledUnknownAsEmpty: true,
-		})...)
+		diags.Append(m.StytchUser.As(ctx, &stytchUser, objectAsOptions)...)
 		role := stytchUser.toDefaultRole()
 		policy.StytchUser = &role
 	}
@@ -147,71 +143,196 @@ func (m rbacPolicyModel) toPolicy(ctx context.Context) (rbacpolicy.Policy, diag.
 // reloadFromPolicy refreshes the Terraform state from an RBAC policy returned by the API.
 // This method is used after Create, Read, and Update operations to ensure the state
 // reflects the actual API response, including computed values like stytch_resources.
+//
+// The API returns items in its own order. Items whose key is already in m (the prior
+// state on Read, the plan on Create and Update) keep m's order, at every nesting level,
+// so the API order never shows up as a diff. Items not in m are appended in API order.
 func (m *rbacPolicyModel) reloadFromPolicy(ctx context.Context, p rbacpolicy.Policy) diag.Diagnostics {
 	var diags diag.Diagnostics
+
+	var d diag.Diagnostics
 
 	m.ID = types.StringValue(m.ProjectSlug.ValueString() + "." + m.EnvironmentSlug.ValueString())
 
 	// B2B fields
-	if p.StytchMember != nil {
-		stytchMember, diag := types.ObjectValueFrom(ctx, rbacPolicyDefaultRoleModel{}.AttributeTypes(), rbacPolicyDefaultRoleModelFrom(*p.StytchMember))
-		diags = append(diags, diag...)
-		m.StytchMember = stytchMember
-	} else {
-		m.StytchMember = types.ObjectNull(rbacPolicyDefaultRoleModel{}.AttributeTypes())
-	}
-
-	if p.StytchAdmin != nil {
-		stytchAdmin, diag := types.ObjectValueFrom(ctx, rbacPolicyDefaultRoleModel{}.AttributeTypes(), rbacPolicyDefaultRoleModelFrom(*p.StytchAdmin))
-		diags = append(diags, diag...)
-		m.StytchAdmin = stytchAdmin
-	} else {
-		m.StytchAdmin = types.ObjectNull(rbacPolicyDefaultRoleModel{}.AttributeTypes())
-	}
+	m.StytchMember, d = defaultRoleValue(ctx, p.StytchMember, m.StytchMember)
+	diags.Append(d...)
+	m.StytchAdmin, d = defaultRoleValue(ctx, p.StytchAdmin, m.StytchAdmin)
+	diags.Append(d...)
 
 	stytchResources := make([]rbacPolicyResourceModel, len(p.StytchResources))
 	for i, r := range p.StytchResources {
 		stytchResources[i] = rbacPolicyResourceModelFrom(r)
 	}
-	stytchResourceSet, diag := types.SetValueFrom(ctx, types.ObjectType{AttrTypes: rbacPolicyResourceModel{}.AttributeTypes()}, stytchResources)
-	diags = append(diags, diag...)
-	m.StytchResources = stytchResourceSet
+	var priorStytchResources []rbacPolicyResourceModel
+	diags.Append(m.StytchResources.ElementsAs(ctx, &priorStytchResources, true)...)
+	m.StytchResources, d = types.ListValueFrom(ctx, types.ObjectType{AttrTypes: rbacPolicyResourceModel{}.AttributeTypes()}, orderResources(stytchResources, priorStytchResources))
+	diags.Append(d...)
 
 	// Consumer field
-	if p.StytchUser != nil {
-		stytchUser, diag := types.ObjectValueFrom(ctx, rbacPolicyDefaultRoleModel{}.AttributeTypes(), rbacPolicyDefaultRoleModelFrom(*p.StytchUser))
-		diags = append(diags, diag...)
-		m.StytchUser = stytchUser
-	} else {
-		m.StytchUser = types.ObjectNull(rbacPolicyDefaultRoleModel{}.AttributeTypes())
-	}
+	m.StytchUser, d = defaultRoleValue(ctx, p.StytchUser, m.StytchUser)
+	diags.Append(d...)
 
 	// Shared fields
 	customRoles := make([]rbacPolicyRoleModel, len(p.CustomRoles))
 	for i, r := range p.CustomRoles {
 		customRoles[i] = rbacPolicyRoleModelFrom(r)
 	}
-	customRoleSet, diag := types.SetValueFrom(ctx, types.ObjectType{AttrTypes: rbacPolicyRoleModel{}.AttributeTypes()}, customRoles)
-	diags = append(diags, diag...)
-	m.CustomRoles = customRoleSet
+	var priorRoles []rbacPolicyRoleModel
+	diags.Append(m.CustomRoles.ElementsAs(ctx, &priorRoles, true)...)
+	m.CustomRoles, d = types.ListValueFrom(ctx, types.ObjectType{AttrTypes: rbacPolicyRoleModel{}.AttributeTypes()}, orderRoles(customRoles, priorRoles))
+	diags.Append(d...)
 
 	customResources := make([]rbacPolicyResourceModel, len(p.CustomResources))
 	for i, r := range p.CustomResources {
 		customResources[i] = rbacPolicyResourceModelFrom(r)
 	}
-	customResourceSet, diag := types.SetValueFrom(ctx, types.ObjectType{AttrTypes: rbacPolicyResourceModel{}.AttributeTypes()}, customResources)
-	diags = append(diags, diag...)
-	m.CustomResources = customResourceSet
+	var priorResources []rbacPolicyResourceModel
+	diags.Append(m.CustomResources.ElementsAs(ctx, &priorResources, true)...)
+	m.CustomResources, d = types.ListValueFrom(ctx, types.ObjectType{AttrTypes: rbacPolicyResourceModel{}.AttributeTypes()}, orderResources(customResources, priorResources))
+	diags.Append(d...)
 
 	customScopes := make([]rbacPolicyScopeModel, len(p.CustomScopes))
 	for i, s := range p.CustomScopes {
 		customScopes[i] = rbacPolicyScopeModelFrom(s)
 	}
-	customScopeSet, diag := types.SetValueFrom(ctx, types.ObjectType{AttrTypes: rbacPolicyScopeModel{}.AttributeTypes()}, customScopes)
-	diags = append(diags, diag...)
-	m.CustomScopes = customScopeSet
+	var priorScopes []rbacPolicyScopeModel
+	diags.Append(m.CustomScopes.ElementsAs(ctx, &priorScopes, true)...)
+	m.CustomScopes, d = types.ListValueFrom(ctx, types.ObjectType{AttrTypes: rbacPolicyScopeModel{}.AttributeTypes()}, orderScopes(customScopes, priorScopes))
+	diags.Append(d...)
 
 	return diags
+}
+
+// defaultRoleValue builds a default role object from the API, with its permissions in prior's order.
+func defaultRoleValue(ctx context.Context, r *rbacpolicy.DefaultRole, prior types.Object) (types.Object, diag.Diagnostics) {
+	attrTypes := rbacPolicyDefaultRoleModel{}.AttributeTypes()
+	if r == nil {
+		return types.ObjectNull(attrTypes), nil
+	}
+	var diags diag.Diagnostics
+	role := rbacPolicyDefaultRoleModelFrom(*r)
+	if !prior.IsNull() && !prior.IsUnknown() {
+		var priorRole rbacPolicyDefaultRoleModel
+		diags.Append(prior.As(ctx, &priorRole, objectAsOptions)...)
+		role.Permissions = orderPermissions(role.Permissions, priorRole.Permissions)
+	}
+	value, d := types.ObjectValueFrom(ctx, attrTypes, role)
+	diags.Append(d...)
+	return value, diags
+}
+
+// objectAsOptions decodes null and unknown values as empty, so a plan, which has
+// unknown values for computed attributes, can be decoded into the model structs.
+var objectAsOptions = basetypes.ObjectAsOptions{
+	UnhandledNullAsEmpty:    true,
+	UnhandledUnknownAsEmpty: true,
+}
+
+// orderByPrior returns items with those whose key appears in prior first, in prior's
+// order, followed by the rest in their original order. nested, when set, orders an
+// item's children against the prior item it was matched with.
+func orderByPrior[T any](items, prior []T, key func(T) string, nested func(item *T, prior T)) []T {
+	if len(prior) == 0 {
+		return items
+	}
+	index := make(map[string]int, len(items))
+	for i, item := range items {
+		index[key(item)] = i
+	}
+	out := make([]T, 0, len(items))
+	for _, p := range prior {
+		i, ok := index[key(p)]
+		if !ok {
+			continue
+		}
+		delete(index, key(p))
+		item := items[i]
+		if nested != nil {
+			nested(&item, p)
+		}
+		out = append(out, item)
+	}
+	for _, item := range items {
+		if _, ok := index[key(item)]; ok {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func stringKey(s types.String) string                  { return s.ValueString() }
+func permissionKey(p rbacPolicyPermissionModel) string { return p.ResourceID.ValueString() }
+func roleKey(r rbacPolicyRoleModel) string             { return r.RoleID.ValueString() }
+func resourceKey(r rbacPolicyResourceModel) string     { return r.ResourceID.ValueString() }
+func scopeKey(s rbacPolicyScopeModel) string           { return s.Scope.ValueString() }
+
+func orderPermissions(items, prior []rbacPolicyPermissionModel) []rbacPolicyPermissionModel {
+	return orderByPrior(items, prior, permissionKey, func(item *rbacPolicyPermissionModel, p rbacPolicyPermissionModel) {
+		item.Actions = orderByPrior(item.Actions, p.Actions, stringKey, nil)
+	})
+}
+
+func orderRoles(items, prior []rbacPolicyRoleModel) []rbacPolicyRoleModel {
+	return orderByPrior(items, prior, roleKey, func(item *rbacPolicyRoleModel, p rbacPolicyRoleModel) {
+		item.Permissions = orderPermissions(item.Permissions, p.Permissions)
+	})
+}
+
+func orderResources(items, prior []rbacPolicyResourceModel) []rbacPolicyResourceModel {
+	return orderByPrior(items, prior, resourceKey, func(item *rbacPolicyResourceModel, p rbacPolicyResourceModel) {
+		item.AvailableActions = orderByPrior(item.AvailableActions, p.AvailableActions, stringKey, nil)
+	})
+}
+
+func orderScopes(items, prior []rbacPolicyScopeModel) []rbacPolicyScopeModel {
+	return orderByPrior(items, prior, scopeKey, func(item *rbacPolicyScopeModel, p rbacPolicyScopeModel) {
+		item.Permissions = orderPermissions(item.Permissions, p.Permissions)
+	})
+}
+
+// uniqueAttribute rejects a list of objects in which two elements have the same
+// value for the named string attribute.
+func uniqueAttribute(name string) validator.List {
+	return uniqueAttributeValidator{name: name}
+}
+
+type uniqueAttributeValidator struct {
+	name string
+}
+
+func (v uniqueAttributeValidator) Description(context.Context) string {
+	return fmt.Sprintf("each element must have a unique %s", v.name)
+}
+
+func (v uniqueAttributeValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v uniqueAttributeValidator) ValidateList(_ context.Context, req validator.ListRequest, resp *validator.ListResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	seen := make(map[string]int, len(req.ConfigValue.Elements()))
+	for i, e := range req.ConfigValue.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		s, ok := obj.Attributes()[v.name].(types.String)
+		if !ok || s.IsNull() || s.IsUnknown() {
+			continue
+		}
+		if first, dup := seen[s.ValueString()]; dup {
+			resp.Diagnostics.AddAttributeError(
+				req.Path.AtListIndex(i),
+				"Duplicate "+v.name,
+				fmt.Sprintf("%s %q is already used by element %d.", v.name, s.ValueString(), first),
+			)
+			continue
+		}
+		seen[s.ValueString()] = i
+	}
 }
 
 // rbacPolicyRoleModel represents a custom role with editable role_id, description, and permissions.
@@ -225,7 +346,7 @@ func (m rbacPolicyRoleModel) AttributeTypes() map[string]attr.Type {
 	return map[string]attr.Type{
 		"role_id":     types.StringType,
 		"description": types.StringType,
-		"permissions": types.SetType{ElemType: types.ObjectType{AttrTypes: rbacPolicyPermissionModel{}.AttributeTypes()}},
+		"permissions": types.ListType{ElemType: types.ObjectType{AttrTypes: rbacPolicyPermissionModel{}.AttributeTypes()}},
 	}
 }
 
@@ -237,7 +358,7 @@ type rbacPolicyDefaultRoleModel struct {
 
 func (m rbacPolicyDefaultRoleModel) AttributeTypes() map[string]attr.Type {
 	return map[string]attr.Type{
-		"permissions": types.SetType{ElemType: types.ObjectType{AttrTypes: rbacPolicyPermissionModel{}.AttributeTypes()}},
+		"permissions": types.ListType{ElemType: types.ObjectType{AttrTypes: rbacPolicyPermissionModel{}.AttributeTypes()}},
 	}
 }
 
@@ -315,7 +436,7 @@ func (m rbacPolicyResourceModel) AttributeTypes() map[string]attr.Type {
 	return map[string]attr.Type{
 		"resource_id":       types.StringType,
 		"description":       types.StringType,
-		"available_actions": types.SetType{ElemType: types.StringType},
+		"available_actions": types.ListType{ElemType: types.StringType},
 	}
 }
 
@@ -355,7 +476,7 @@ func (m rbacPolicyScopeModel) AttributeTypes() map[string]attr.Type {
 	return map[string]attr.Type{
 		"scope":       types.StringType,
 		"description": types.StringType,
-		"permissions": types.SetType{ElemType: types.ObjectType{AttrTypes: rbacPolicyPermissionModel{}.AttributeTypes()}},
+		"permissions": types.ListType{ElemType: types.ObjectType{AttrTypes: rbacPolicyPermissionModel{}.AttributeTypes()}},
 	}
 }
 
@@ -399,7 +520,7 @@ type rbacPolicyPermissionModel struct {
 func (m rbacPolicyPermissionModel) AttributeTypes() map[string]attr.Type {
 	return map[string]attr.Type{
 		"resource_id": types.StringType,
-		"actions":     types.SetType{ElemType: types.StringType},
+		"actions":     types.ListType{ElemType: types.StringType},
 	}
 }
 
@@ -434,16 +555,63 @@ func (r *rbacPolicyResource) Configure(ctx context.Context, req resource.Configu
 	r.client = providerClients.Management
 }
 
-func (r *rbacPolicyResource) UpgradeState(context.Context) map[int64]resource.StateUpgrader {
+func (r *rbacPolicyResource) UpgradeState(ctx context.Context) map[int64]resource.StateUpgrader {
+	var current resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &current)
 	return map[int64]resource.StateUpgrader{
 		0: {
 			PriorSchema:   &rbacPolicyResourceLegacySchema,
-			StateUpgrader: r.upgradeRBACPolicyStateV0ToV1,
+			StateUpgrader: r.upgradeRBACPolicyStateV0ToV2,
+		},
+		1: {
+			PriorSchema:   &current.Schema,
+			StateUpgrader: r.upgradeRBACPolicyStateV1ToV2,
 		},
 	}
 }
 
-func (r *rbacPolicyResource) upgradeRBACPolicyStateV0ToV1(
+// upgradeRBACPolicyStateV1ToV2 converts the set attributes of schema version 1 to lists,
+// which share their JSON encoding. Terraform stored sets of objects in hash order, so
+// every list is sorted by key.
+func (r *rbacPolicyResource) upgradeRBACPolicyStateV1ToV2(
+	_ context.Context, req resource.UpgradeStateRequest, resp *resource.UpgradeStateResponse,
+) {
+	sorted, err := tftypes.Transform(req.State.Raw, func(_ *tftypes.AttributePath, v tftypes.Value) (tftypes.Value, error) {
+		if !v.Type().Is(tftypes.List{}) || !v.IsKnown() || v.IsNull() {
+			return v, nil
+		}
+		var elems []tftypes.Value
+		if err := v.As(&elems); err != nil {
+			return v, err
+		}
+		slices.SortStableFunc(elems, func(a, b tftypes.Value) int { return cmp.Compare(listElementKey(a), listElementKey(b)) })
+		return tftypes.NewValue(v.Type(), elems), nil
+	})
+	if err != nil {
+		resp.Diagnostics.AddError("Failed to sort prior RBAC policy state", err.Error())
+		return
+	}
+	resp.State.Raw = sorted
+}
+
+func listElementKey(v tftypes.Value) string {
+	var key string
+	if v.Type().Is(tftypes.String) {
+		_ = v.As(&key)
+		return key
+	}
+	var attrs map[string]tftypes.Value
+	_ = v.As(&attrs)
+	for _, name := range []string{"role_id", "scope", "resource_id"} {
+		if id, ok := attrs[name]; ok {
+			_ = id.As(&key)
+			break
+		}
+	}
+	return key
+}
+
+func (r *rbacPolicyResource) upgradeRBACPolicyStateV0ToV2(
 	ctx context.Context, req resource.UpgradeStateRequest, resp *resource.UpgradeStateResponse,
 ) {
 	if req.State == nil {
@@ -485,11 +653,11 @@ func (r *rbacPolicyResource) upgradeRBACPolicyStateV0ToV1(
 		LastUpdated:     types.StringValue(time.Now().Format(time.RFC850)),
 		StytchMember:    types.ObjectNull(rbacPolicyDefaultRoleModel{}.AttributeTypes()),
 		StytchAdmin:     types.ObjectNull(rbacPolicyDefaultRoleModel{}.AttributeTypes()),
-		StytchResources: types.SetNull(types.ObjectType{AttrTypes: rbacPolicyResourceModel{}.AttributeTypes()}),
+		StytchResources: types.ListNull(types.ObjectType{AttrTypes: rbacPolicyResourceModel{}.AttributeTypes()}),
 		StytchUser:      types.ObjectNull(rbacPolicyDefaultRoleModel{}.AttributeTypes()),
-		CustomRoles:     types.SetNull(types.ObjectType{AttrTypes: rbacPolicyRoleModel{}.AttributeTypes()}),
-		CustomResources: types.SetNull(types.ObjectType{AttrTypes: rbacPolicyResourceModel{}.AttributeTypes()}),
-		CustomScopes:    types.SetNull(types.ObjectType{AttrTypes: rbacPolicyScopeModel{}.AttributeTypes()}),
+		CustomRoles:     types.ListNull(types.ObjectType{AttrTypes: rbacPolicyRoleModel{}.AttributeTypes()}),
+		CustomResources: types.ListNull(types.ObjectType{AttrTypes: rbacPolicyResourceModel{}.AttributeTypes()}),
+		CustomScopes:    types.ListNull(types.ObjectType{AttrTypes: rbacPolicyScopeModel{}.AttributeTypes()}),
 	}
 
 	diags = newState.reloadFromPolicy(ctx, getResp.Policy)
@@ -510,9 +678,10 @@ func (r *rbacPolicyResource) Metadata(_ context.Context, req resource.MetadataRe
 // defaultRoleAttributes defines the schema for Stytch default roles (stytch_member, stytch_admin, stytch_user).
 // These roles only have permissions; role_id and description are managed by Stytch.
 var defaultRoleAttributes = map[string]schema.Attribute{
-	"permissions": schema.SetNestedAttribute{
-		Optional: true,
-		Computed: true,
+	"permissions": schema.ListNestedAttribute{
+		Optional:   true,
+		Computed:   true,
+		Validators: []validator.List{uniqueAttribute("resource_id")},
 		NestedObject: schema.NestedAttributeObject{
 			Attributes: map[string]schema.Attribute{
 				"resource_id": schema.StringAttribute{
@@ -520,11 +689,12 @@ var defaultRoleAttributes = map[string]schema.Attribute{
 					Computed:    true,
 					Description: "The ID of the resource that the role can perform actions on.",
 				},
-				"actions": schema.SetAttribute{
+				"actions": schema.ListAttribute{
 					Optional:    true,
 					Computed:    true,
 					ElementType: types.StringType,
 					Description: "An array of actions that the role can perform on the given resource",
+					Validators:  []validator.List{listvalidator.UniqueValues()},
 				},
 			},
 		},
@@ -543,9 +713,10 @@ var roleAttributes = map[string]schema.Attribute{
 		Computed:    true,
 		Description: "A description of the role",
 	},
-	"permissions": schema.SetNestedAttribute{
-		Optional: true,
-		Computed: true,
+	"permissions": schema.ListNestedAttribute{
+		Optional:   true,
+		Computed:   true,
+		Validators: []validator.List{uniqueAttribute("resource_id")},
 		NestedObject: schema.NestedAttributeObject{
 			Attributes: map[string]schema.Attribute{
 				"resource_id": schema.StringAttribute{
@@ -553,11 +724,12 @@ var roleAttributes = map[string]schema.Attribute{
 					Computed:    true,
 					Description: "The ID of the resource that the role can perform actions on.",
 				},
-				"actions": schema.SetAttribute{
+				"actions": schema.ListAttribute{
 					Optional:    true,
 					Computed:    true,
 					ElementType: types.StringType,
 					Description: "An array of actions that the role can perform on the given resource",
+					Validators:  []validator.List{listvalidator.UniqueValues()},
 				},
 			},
 		},
@@ -575,18 +747,19 @@ var resourceAttributes = map[string]schema.Attribute{
 		Computed:    true,
 		Description: "A description of the resource",
 	},
-	"available_actions": schema.SetAttribute{
+	"available_actions": schema.ListAttribute{
 		Optional:    true,
 		Computed:    true,
 		ElementType: types.StringType,
 		Description: "The actions that can be granted for this resource",
+		Validators:  []validator.List{listvalidator.UniqueValues()},
 	},
 }
 
 // Schema defines the schema for the resource.
 func (r *rbacPolicyResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Version: 1,
+		Version: 2,
 		Description: "A role-based access control (RBAC) policy for an environment. Supports both B2B and Consumer projects.\n\n" +
 			"**B2B-specific fields:** stytch_member, stytch_admin, stytch_resources\n" +
 			"**Consumer-specific fields:** stytch_user\n" +
@@ -633,7 +806,7 @@ func (r *rbacPolicyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 					"Default permissions for Stytch resources must be retained.",
 				Attributes: defaultRoleAttributes,
 			},
-			"stytch_resources": schema.SetNestedAttribute{
+			"stytch_resources": schema.ListNestedAttribute{
 				Computed: true,
 				Description: "**B2B only:** Resources created by Stytch that always exist. " +
 					"This field is read-only and cannot be overridden or deleted.",
@@ -648,26 +821,29 @@ func (r *rbacPolicyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 					"Default permissions for Stytch resources must be retained.",
 				Attributes: defaultRoleAttributes,
 			},
-			"custom_roles": schema.SetNestedAttribute{
+			"custom_roles": schema.ListNestedAttribute{
 				Optional:    true,
 				Computed:    true,
 				Description: "Additional roles that exist within the environment beyond the default Stytch roles.",
+				Validators:  []validator.List{uniqueAttribute("role_id")},
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: roleAttributes,
 				},
 			},
-			"custom_resources": schema.SetNestedAttribute{
+			"custom_resources": schema.ListNestedAttribute{
 				Optional:    true,
 				Computed:    true,
 				Description: "Resources that exist within the environment beyond those defined in stytch_resources.",
+				Validators:  []validator.List{uniqueAttribute("resource_id")},
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: resourceAttributes,
 				},
 			},
-			"custom_scopes": schema.SetNestedAttribute{
+			"custom_scopes": schema.ListNestedAttribute{
 				Optional:    true,
 				Computed:    true,
 				Description: "Additional scopes that exist within the environment beyond those defined by default.",
+				Validators:  []validator.List{uniqueAttribute("scope")},
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"scope": schema.StringAttribute{
@@ -680,9 +856,10 @@ func (r *rbacPolicyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 							Computed:    true,
 							Description: "A description of the scope",
 						},
-						"permissions": schema.SetNestedAttribute{
-							Optional: true,
-							Computed: true,
+						"permissions": schema.ListNestedAttribute{
+							Optional:   true,
+							Computed:   true,
+							Validators: []validator.List{uniqueAttribute("resource_id")},
 							NestedObject: schema.NestedAttributeObject{
 								Attributes: map[string]schema.Attribute{
 									"resource_id": schema.StringAttribute{
@@ -690,11 +867,12 @@ func (r *rbacPolicyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 										Computed:    true,
 										Description: "The ID of the resource that the scope can perform actions on.",
 									},
-									"actions": schema.SetAttribute{
+									"actions": schema.ListAttribute{
 										Optional:    true,
 										Computed:    true,
 										ElementType: types.StringType,
 										Description: "An array of actions that the scope can perform on the given resource",
+										Validators:  []validator.List{listvalidator.UniqueValues()},
 									},
 								},
 							},
