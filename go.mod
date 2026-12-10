@@ -9,7 +9,7 @@ require (
 	github.com/hashicorp/terraform-plugin-go v0.28.0
 	github.com/hashicorp/terraform-plugin-log v0.9.0
 	github.com/hashicorp/terraform-plugin-testing v1.13.2
-	github.com/stytchauth/stytch-go/v18 v18.1.0
+	github.com/stytchauth/stytch-go/v18 v18.1.1
 	github.com/stytchauth/stytch-management-go/v3 v3.2.0
 )
 
