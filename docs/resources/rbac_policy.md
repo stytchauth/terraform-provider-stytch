@@ -226,9 +226,9 @@ resource "stytch_rbac_policy" "consumer_example" {
 
 ### Optional
 
-- `custom_resources` (Attributes Set) Resources that exist within the environment beyond those defined in stytch_resources. (see [below for nested schema](#nestedatt--custom_resources))
-- `custom_roles` (Attributes Set) Additional roles that exist within the environment beyond the default Stytch roles. (see [below for nested schema](#nestedatt--custom_roles))
-- `custom_scopes` (Attributes Set) Additional scopes that exist within the environment beyond those defined by default. (see [below for nested schema](#nestedatt--custom_scopes))
+- `custom_resources` (Attributes List) Resources that exist within the environment beyond those defined in stytch_resources. (see [below for nested schema](#nestedatt--custom_resources))
+- `custom_roles` (Attributes List) Additional roles that exist within the environment beyond the default Stytch roles. (see [below for nested schema](#nestedatt--custom_roles))
+- `custom_scopes` (Attributes List) Additional scopes that exist within the environment beyond those defined by default. (see [below for nested schema](#nestedatt--custom_scopes))
 - `stytch_admin` (Attributes) **B2B only:** The role assigned to admins within an organization. Default permissions for Stytch resources must be retained. (see [below for nested schema](#nestedatt--stytch_admin))
 - `stytch_member` (Attributes) **B2B only:** The default role given to members within the environment. Default permissions for Stytch resources must be retained. (see [below for nested schema](#nestedatt--stytch_member))
 - `stytch_user` (Attributes) **Consumer only:** The default role given to users within the environment. Default permissions for Stytch resources must be retained. (see [below for nested schema](#nestedatt--stytch_user))
@@ -237,14 +237,14 @@ resource "stytch_rbac_policy" "consumer_example" {
 
 - `id` (String) A computed ID field used for Terraform resource management (format: project_slug.environment_slug).
 - `last_updated` (String) Timestamp of the last Terraform update.
-- `stytch_resources` (Attributes Set) **B2B only:** Resources created by Stytch that always exist. This field is read-only and cannot be overridden or deleted. (see [below for nested schema](#nestedatt--stytch_resources))
+- `stytch_resources` (Attributes List) **B2B only:** Resources created by Stytch that always exist. This field is read-only and cannot be overridden or deleted. (see [below for nested schema](#nestedatt--stytch_resources))
 
 <a id="nestedatt--custom_resources"></a>
 ### Nested Schema for `custom_resources`
 
 Optional:
 
-- `available_actions` (Set of String) The actions that can be granted for this resource
+- `available_actions` (List of String) The actions that can be granted for this resource
 - `description` (String) A description of the resource
 - `resource_id` (String) A human-readable name that is unique within the environment
 
@@ -255,7 +255,7 @@ Optional:
 Optional:
 
 - `description` (String) A description of the role
-- `permissions` (Attributes Set) (see [below for nested schema](#nestedatt--custom_roles--permissions))
+- `permissions` (Attributes List) (see [below for nested schema](#nestedatt--custom_roles--permissions))
 - `role_id` (String) A human-readable name that is unique within the environment
 
 <a id="nestedatt--custom_roles--permissions"></a>
@@ -263,7 +263,7 @@ Optional:
 
 Optional:
 
-- `actions` (Set of String) An array of actions that the role can perform on the given resource
+- `actions` (List of String) An array of actions that the role can perform on the given resource
 - `resource_id` (String) The ID of the resource that the role can perform actions on.
 
 
@@ -274,7 +274,7 @@ Optional:
 Optional:
 
 - `description` (String) A description of the scope
-- `permissions` (Attributes Set) (see [below for nested schema](#nestedatt--custom_scopes--permissions))
+- `permissions` (Attributes List) (see [below for nested schema](#nestedatt--custom_scopes--permissions))
 - `scope` (String) A human-readable name that is unique within the environment
 
 <a id="nestedatt--custom_scopes--permissions"></a>
@@ -282,7 +282,7 @@ Optional:
 
 Optional:
 
-- `actions` (Set of String) An array of actions that the scope can perform on the given resource
+- `actions` (List of String) An array of actions that the scope can perform on the given resource
 - `resource_id` (String) The ID of the resource that the scope can perform actions on.
 
 
@@ -292,14 +292,14 @@ Optional:
 
 Optional:
 
-- `permissions` (Attributes Set) (see [below for nested schema](#nestedatt--stytch_admin--permissions))
+- `permissions` (Attributes List) (see [below for nested schema](#nestedatt--stytch_admin--permissions))
 
 <a id="nestedatt--stytch_admin--permissions"></a>
 ### Nested Schema for `stytch_admin.permissions`
 
 Optional:
 
-- `actions` (Set of String) An array of actions that the role can perform on the given resource
+- `actions` (List of String) An array of actions that the role can perform on the given resource
 - `resource_id` (String) The ID of the resource that the role can perform actions on.
 
 
@@ -309,14 +309,14 @@ Optional:
 
 Optional:
 
-- `permissions` (Attributes Set) (see [below for nested schema](#nestedatt--stytch_member--permissions))
+- `permissions` (Attributes List) (see [below for nested schema](#nestedatt--stytch_member--permissions))
 
 <a id="nestedatt--stytch_member--permissions"></a>
 ### Nested Schema for `stytch_member.permissions`
 
 Optional:
 
-- `actions` (Set of String) An array of actions that the role can perform on the given resource
+- `actions` (List of String) An array of actions that the role can perform on the given resource
 - `resource_id` (String) The ID of the resource that the role can perform actions on.
 
 
@@ -326,14 +326,14 @@ Optional:
 
 Optional:
 
-- `permissions` (Attributes Set) (see [below for nested schema](#nestedatt--stytch_user--permissions))
+- `permissions` (Attributes List) (see [below for nested schema](#nestedatt--stytch_user--permissions))
 
 <a id="nestedatt--stytch_user--permissions"></a>
 ### Nested Schema for `stytch_user.permissions`
 
 Optional:
 
-- `actions` (Set of String) An array of actions that the role can perform on the given resource
+- `actions` (List of String) An array of actions that the role can perform on the given resource
 - `resource_id` (String) The ID of the resource that the role can perform actions on.
 
 
@@ -343,7 +343,7 @@ Optional:
 
 Optional:
 
-- `available_actions` (Set of String) The actions that can be granted for this resource
+- `available_actions` (List of String) The actions that can be granted for this resource
 - `description` (String) A description of the resource
 - `resource_id` (String) A human-readable name that is unique within the environment
 
