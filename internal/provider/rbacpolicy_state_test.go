@@ -53,8 +53,12 @@ func TestRBACPolicyReadsSetStateAtVersion1(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	rolesValue, ok := roles.(tftypes.Value)
+	if !ok {
+		t.Fatalf("custom_roles is %T, want tftypes.Value", roles)
+	}
 	var elems []tftypes.Value
-	if err := roles.(tftypes.Value).As(&elems); err != nil {
+	if err := rolesValue.As(&elems); err != nil {
 		t.Fatal(err)
 	}
 	var ids []string
