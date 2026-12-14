@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -13,6 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
@@ -47,13 +49,13 @@ type rbacPolicyModel struct {
 	// B2B-only fields
 	StytchMember    types.Object `tfsdk:"stytch_member"`
 	StytchAdmin     types.Object `tfsdk:"stytch_admin"`
-	StytchResources types.Set    `tfsdk:"stytch_resources"`
+	StytchResources types.List   `tfsdk:"stytch_resources"`
 	// Consumer-only field
 	StytchUser types.Object `tfsdk:"stytch_user"`
 	// Shared fields
-	CustomRoles     types.Set `tfsdk:"custom_roles"`
-	CustomResources types.Set `tfsdk:"custom_resources"`
-	CustomScopes    types.Set `tfsdk:"custom_scopes"`
+	CustomRoles     types.List `tfsdk:"custom_roles"`
+	CustomResources types.List `tfsdk:"custom_resources"`
+	CustomScopes    types.List `tfsdk:"custom_scopes"`
 }
 
 type rbacPolicyResourceModelV0 struct {
@@ -173,9 +175,9 @@ func (m *rbacPolicyModel) reloadFromPolicy(ctx context.Context, p rbacpolicy.Pol
 	for i, r := range p.StytchResources {
 		stytchResources[i] = rbacPolicyResourceModelFrom(r)
 	}
-	stytchResourceSet, diag := types.SetValueFrom(ctx, types.ObjectType{AttrTypes: rbacPolicyResourceModel{}.AttributeTypes()}, stytchResources)
+	stytchResourceList, diag := types.ListValueFrom(ctx, types.ObjectType{AttrTypes: rbacPolicyResourceModel{}.AttributeTypes()}, stytchResources)
 	diags = append(diags, diag...)
-	m.StytchResources = stytchResourceSet
+	m.StytchResources = stytchResourceList
 
 	// Consumer field
 	if p.StytchUser != nil {
@@ -191,27 +193,71 @@ func (m *rbacPolicyModel) reloadFromPolicy(ctx context.Context, p rbacpolicy.Pol
 	for i, r := range p.CustomRoles {
 		customRoles[i] = rbacPolicyRoleModelFrom(r)
 	}
-	customRoleSet, diag := types.SetValueFrom(ctx, types.ObjectType{AttrTypes: rbacPolicyRoleModel{}.AttributeTypes()}, customRoles)
+	customRoleList, diag := types.ListValueFrom(ctx, types.ObjectType{AttrTypes: rbacPolicyRoleModel{}.AttributeTypes()}, customRoles)
 	diags = append(diags, diag...)
-	m.CustomRoles = customRoleSet
+	m.CustomRoles = customRoleList
 
 	customResources := make([]rbacPolicyResourceModel, len(p.CustomResources))
 	for i, r := range p.CustomResources {
 		customResources[i] = rbacPolicyResourceModelFrom(r)
 	}
-	customResourceSet, diag := types.SetValueFrom(ctx, types.ObjectType{AttrTypes: rbacPolicyResourceModel{}.AttributeTypes()}, customResources)
+	customResourceList, diag := types.ListValueFrom(ctx, types.ObjectType{AttrTypes: rbacPolicyResourceModel{}.AttributeTypes()}, customResources)
 	diags = append(diags, diag...)
-	m.CustomResources = customResourceSet
+	m.CustomResources = customResourceList
 
 	customScopes := make([]rbacPolicyScopeModel, len(p.CustomScopes))
 	for i, s := range p.CustomScopes {
 		customScopes[i] = rbacPolicyScopeModelFrom(s)
 	}
-	customScopeSet, diag := types.SetValueFrom(ctx, types.ObjectType{AttrTypes: rbacPolicyScopeModel{}.AttributeTypes()}, customScopes)
+	customScopeList, diag := types.ListValueFrom(ctx, types.ObjectType{AttrTypes: rbacPolicyScopeModel{}.AttributeTypes()}, customScopes)
 	diags = append(diags, diag...)
-	m.CustomScopes = customScopeSet
+	m.CustomScopes = customScopeList
 
 	return diags
+}
+
+// uniqueAttribute rejects a list of objects in which two elements have the same
+// value for the named string attribute.
+func uniqueAttribute(name string) validator.List {
+	return uniqueAttributeValidator{name: name}
+}
+
+type uniqueAttributeValidator struct {
+	name string
+}
+
+func (v uniqueAttributeValidator) Description(context.Context) string {
+	return fmt.Sprintf("each element must have a unique %s", v.name)
+}
+
+func (v uniqueAttributeValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v uniqueAttributeValidator) ValidateList(_ context.Context, req validator.ListRequest, resp *validator.ListResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	seen := make(map[string]int, len(req.ConfigValue.Elements()))
+	for i, e := range req.ConfigValue.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		s, ok := obj.Attributes()[v.name].(types.String)
+		if !ok || s.IsNull() || s.IsUnknown() {
+			continue
+		}
+		if first, dup := seen[s.ValueString()]; dup {
+			resp.Diagnostics.AddAttributeError(
+				req.Path.AtListIndex(i),
+				"Duplicate "+v.name,
+				fmt.Sprintf("%s %q is already used by element %d.", v.name, s.ValueString(), first),
+			)
+			continue
+		}
+		seen[s.ValueString()] = i
+	}
 }
 
 // rbacPolicyRoleModel represents a custom role with editable role_id, description, and permissions.
@@ -225,7 +271,7 @@ func (m rbacPolicyRoleModel) AttributeTypes() map[string]attr.Type {
 	return map[string]attr.Type{
 		"role_id":     types.StringType,
 		"description": types.StringType,
-		"permissions": types.SetType{ElemType: types.ObjectType{AttrTypes: rbacPolicyPermissionModel{}.AttributeTypes()}},
+		"permissions": types.ListType{ElemType: types.ObjectType{AttrTypes: rbacPolicyPermissionModel{}.AttributeTypes()}},
 	}
 }
 
@@ -237,7 +283,7 @@ type rbacPolicyDefaultRoleModel struct {
 
 func (m rbacPolicyDefaultRoleModel) AttributeTypes() map[string]attr.Type {
 	return map[string]attr.Type{
-		"permissions": types.SetType{ElemType: types.ObjectType{AttrTypes: rbacPolicyPermissionModel{}.AttributeTypes()}},
+		"permissions": types.ListType{ElemType: types.ObjectType{AttrTypes: rbacPolicyPermissionModel{}.AttributeTypes()}},
 	}
 }
 
@@ -315,7 +361,7 @@ func (m rbacPolicyResourceModel) AttributeTypes() map[string]attr.Type {
 	return map[string]attr.Type{
 		"resource_id":       types.StringType,
 		"description":       types.StringType,
-		"available_actions": types.SetType{ElemType: types.StringType},
+		"available_actions": types.ListType{ElemType: types.StringType},
 	}
 }
 
@@ -355,7 +401,7 @@ func (m rbacPolicyScopeModel) AttributeTypes() map[string]attr.Type {
 	return map[string]attr.Type{
 		"scope":       types.StringType,
 		"description": types.StringType,
-		"permissions": types.SetType{ElemType: types.ObjectType{AttrTypes: rbacPolicyPermissionModel{}.AttributeTypes()}},
+		"permissions": types.ListType{ElemType: types.ObjectType{AttrTypes: rbacPolicyPermissionModel{}.AttributeTypes()}},
 	}
 }
 
@@ -399,7 +445,7 @@ type rbacPolicyPermissionModel struct {
 func (m rbacPolicyPermissionModel) AttributeTypes() map[string]attr.Type {
 	return map[string]attr.Type{
 		"resource_id": types.StringType,
-		"actions":     types.SetType{ElemType: types.StringType},
+		"actions":     types.ListType{ElemType: types.StringType},
 	}
 }
 
@@ -485,11 +531,11 @@ func (r *rbacPolicyResource) upgradeRBACPolicyStateV0ToV1(
 		LastUpdated:     types.StringValue(time.Now().Format(time.RFC850)),
 		StytchMember:    types.ObjectNull(rbacPolicyDefaultRoleModel{}.AttributeTypes()),
 		StytchAdmin:     types.ObjectNull(rbacPolicyDefaultRoleModel{}.AttributeTypes()),
-		StytchResources: types.SetNull(types.ObjectType{AttrTypes: rbacPolicyResourceModel{}.AttributeTypes()}),
+		StytchResources: types.ListNull(types.ObjectType{AttrTypes: rbacPolicyResourceModel{}.AttributeTypes()}),
 		StytchUser:      types.ObjectNull(rbacPolicyDefaultRoleModel{}.AttributeTypes()),
-		CustomRoles:     types.SetNull(types.ObjectType{AttrTypes: rbacPolicyRoleModel{}.AttributeTypes()}),
-		CustomResources: types.SetNull(types.ObjectType{AttrTypes: rbacPolicyResourceModel{}.AttributeTypes()}),
-		CustomScopes:    types.SetNull(types.ObjectType{AttrTypes: rbacPolicyScopeModel{}.AttributeTypes()}),
+		CustomRoles:     types.ListNull(types.ObjectType{AttrTypes: rbacPolicyRoleModel{}.AttributeTypes()}),
+		CustomResources: types.ListNull(types.ObjectType{AttrTypes: rbacPolicyResourceModel{}.AttributeTypes()}),
+		CustomScopes:    types.ListNull(types.ObjectType{AttrTypes: rbacPolicyScopeModel{}.AttributeTypes()}),
 	}
 
 	diags = newState.reloadFromPolicy(ctx, getResp.Policy)
@@ -510,9 +556,10 @@ func (r *rbacPolicyResource) Metadata(_ context.Context, req resource.MetadataRe
 // defaultRoleAttributes defines the schema for Stytch default roles (stytch_member, stytch_admin, stytch_user).
 // These roles only have permissions; role_id and description are managed by Stytch.
 var defaultRoleAttributes = map[string]schema.Attribute{
-	"permissions": schema.SetNestedAttribute{
-		Optional: true,
-		Computed: true,
+	"permissions": schema.ListNestedAttribute{
+		Optional:   true,
+		Computed:   true,
+		Validators: []validator.List{uniqueAttribute("resource_id")},
 		NestedObject: schema.NestedAttributeObject{
 			Attributes: map[string]schema.Attribute{
 				"resource_id": schema.StringAttribute{
@@ -520,11 +567,12 @@ var defaultRoleAttributes = map[string]schema.Attribute{
 					Computed:    true,
 					Description: "The ID of the resource that the role can perform actions on.",
 				},
-				"actions": schema.SetAttribute{
+				"actions": schema.ListAttribute{
 					Optional:    true,
 					Computed:    true,
 					ElementType: types.StringType,
 					Description: "An array of actions that the role can perform on the given resource",
+					Validators:  []validator.List{listvalidator.UniqueValues()},
 				},
 			},
 		},
@@ -543,9 +591,10 @@ var roleAttributes = map[string]schema.Attribute{
 		Computed:    true,
 		Description: "A description of the role",
 	},
-	"permissions": schema.SetNestedAttribute{
-		Optional: true,
-		Computed: true,
+	"permissions": schema.ListNestedAttribute{
+		Optional:   true,
+		Computed:   true,
+		Validators: []validator.List{uniqueAttribute("resource_id")},
 		NestedObject: schema.NestedAttributeObject{
 			Attributes: map[string]schema.Attribute{
 				"resource_id": schema.StringAttribute{
@@ -553,11 +602,12 @@ var roleAttributes = map[string]schema.Attribute{
 					Computed:    true,
 					Description: "The ID of the resource that the role can perform actions on.",
 				},
-				"actions": schema.SetAttribute{
+				"actions": schema.ListAttribute{
 					Optional:    true,
 					Computed:    true,
 					ElementType: types.StringType,
 					Description: "An array of actions that the role can perform on the given resource",
+					Validators:  []validator.List{listvalidator.UniqueValues()},
 				},
 			},
 		},
@@ -575,11 +625,12 @@ var resourceAttributes = map[string]schema.Attribute{
 		Computed:    true,
 		Description: "A description of the resource",
 	},
-	"available_actions": schema.SetAttribute{
+	"available_actions": schema.ListAttribute{
 		Optional:    true,
 		Computed:    true,
 		ElementType: types.StringType,
 		Description: "The actions that can be granted for this resource",
+		Validators:  []validator.List{listvalidator.UniqueValues()},
 	},
 }
 
@@ -633,7 +684,7 @@ func (r *rbacPolicyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 					"Default permissions for Stytch resources must be retained.",
 				Attributes: defaultRoleAttributes,
 			},
-			"stytch_resources": schema.SetNestedAttribute{
+			"stytch_resources": schema.ListNestedAttribute{
 				Computed: true,
 				Description: "**B2B only:** Resources created by Stytch that always exist. " +
 					"This field is read-only and cannot be overridden or deleted.",
@@ -648,26 +699,29 @@ func (r *rbacPolicyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 					"Default permissions for Stytch resources must be retained.",
 				Attributes: defaultRoleAttributes,
 			},
-			"custom_roles": schema.SetNestedAttribute{
+			"custom_roles": schema.ListNestedAttribute{
 				Optional:    true,
 				Computed:    true,
 				Description: "Additional roles that exist within the environment beyond the default Stytch roles.",
+				Validators:  []validator.List{uniqueAttribute("role_id")},
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: roleAttributes,
 				},
 			},
-			"custom_resources": schema.SetNestedAttribute{
+			"custom_resources": schema.ListNestedAttribute{
 				Optional:    true,
 				Computed:    true,
 				Description: "Resources that exist within the environment beyond those defined in stytch_resources.",
+				Validators:  []validator.List{uniqueAttribute("resource_id")},
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: resourceAttributes,
 				},
 			},
-			"custom_scopes": schema.SetNestedAttribute{
+			"custom_scopes": schema.ListNestedAttribute{
 				Optional:    true,
 				Computed:    true,
 				Description: "Additional scopes that exist within the environment beyond those defined by default.",
+				Validators:  []validator.List{uniqueAttribute("scope")},
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"scope": schema.StringAttribute{
@@ -680,9 +734,10 @@ func (r *rbacPolicyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 							Computed:    true,
 							Description: "A description of the scope",
 						},
-						"permissions": schema.SetNestedAttribute{
-							Optional: true,
-							Computed: true,
+						"permissions": schema.ListNestedAttribute{
+							Optional:   true,
+							Computed:   true,
+							Validators: []validator.List{uniqueAttribute("resource_id")},
 							NestedObject: schema.NestedAttributeObject{
 								Attributes: map[string]schema.Attribute{
 									"resource_id": schema.StringAttribute{
@@ -690,11 +745,12 @@ func (r *rbacPolicyResource) Schema(_ context.Context, _ resource.SchemaRequest,
 										Computed:    true,
 										Description: "The ID of the resource that the scope can perform actions on.",
 									},
-									"actions": schema.SetAttribute{
+									"actions": schema.ListAttribute{
 										Optional:    true,
 										Computed:    true,
 										ElementType: types.StringType,
 										Description: "An array of actions that the scope can perform on the given resource",
+										Validators:  []validator.List{listvalidator.UniqueValues()},
 									},
 								},
 							},
